@@ -48,6 +48,78 @@
       <div class="desc">todo</div>
     </li>
   </ul>
+
+  <h2 id="firmware-requirements">Firmware requirements</h2>
+  <p class="subtitle">Scope: <code>flight-computer-2026-27</code>, all flight-critical code.</p>
+  <p>
+    These are the failure-handling rules the flight computer firmware
+    follows. New code in this repo should follow them too. Referenced from
+    <a href="training.html#module-2">training module 2</a>.
+  </p>
+
+  <h3 id="fc-1">FC-1: a failed peripheral must not halt the flight computer</h3>
+  <p><code>src/bin/main.rs</code></p>
+  <pre><code>let radio = match Radio::new(lora_spi, lora_nss, lora_reset, lora_dio1, lora_busy).await {
+    Ok(radio) => Some(radio),
+    Err(e) => {
+        warn!("LoRa radio init failed: {:?}; continuing without broadcast", e);
+        None
+    }
+};</code></pre>
+  <p>
+    Radio and OLED init both return <code>Option</code> instead of
+    unwrapping. The flight state machine in <code>flight.rs</code> never
+    touches either one directly, so it has no way to know or care if they
+    exist. A loose wire on the OLED's I2C bus costs you the screen. A radio
+    that fails to init costs you telemetry. Neither one costs you the
+    state machine, which is the part that actually matters for recovery.
+  </p>
+
+  <h3 id="fc-2">FC-2: a failed step inside an operation must fail that step, not the process</h3>
+  <p><code>Radio::broadcast</code> in <code>src/lora.rs</code></p>
+  <pre><code>if let Err(e) = self.lora.prepare_for_tx(/* ... */).await {
+    warn!("lora: prepare_for_tx failed: {:?}", e);
+    self.last_tx_ok = Some(false);
+    return;
+}
+
+if let Err(e) = self.lora.tx().await {
+    warn!("lora: tx failed: {:?}", e);
+    self.last_tx_ok = Some(false);
+    return;
+}</code></pre>
+  <p>
+    Sending one telemetry packet is three SPI operations in a row. Nothing
+    here panics on an error; it logs, records the failure in
+    <code>last_tx_ok</code> (shown on the OLED as <code>RADIO TX
+    ERR</code>), and returns. The next loop iteration tries again from
+    scratch. A dropped packet is acceptable loss. A crash from one
+    timed-out SPI transfer is not.
+  </p>
+
+  <h3 id="fc-3">FC-3: timing and range margins must be calculated, not assumed</h3>
+  <p>the comment above <code>SPREADING_FACTOR</code> in <code>src/lora.rs</code></p>
+  <p>
+    The LoRa spreading factor, bandwidth, and coding rate were picked
+    after working out the actual time-on-air of a packet (about 11ms) and
+    checking it against the regulatory dwell-time limit for that frequency
+    band, with margin to spare. The comment explicitly warns against
+    lowering the bandwidth or raising the spreading factor without redoing
+    that math. A setting that "seems to work on the bench" is not the same
+    as a setting with a known margin.
+  </p>
+
+  <h3 id="fc-4">FC-4: document what your hardware cannot measure, not just what it can</h3>
+  <p><code>src/power.rs</code></p>
+  <p>
+    The doc comment on <code>Telemetry</code> states plainly that the
+    AXP2101 power chip has no current or power measurement register at
+    all, only voltage ADCs and a fuel-gauge percentage, and says this was
+    confirmed against the chip's register reference rather than assumed.
+    If you don't write that down, the next person (possibly you, in six
+    months) will waste time looking for a field that was never going to
+    exist.
+  </p>
 </main>
 
 <footer>

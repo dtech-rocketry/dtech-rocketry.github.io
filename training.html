@@ -26,11 +26,440 @@
     <li>Attend meetings and pick a subteam.</li>
     <li>Read the <a href="docs.html">documentation</a> for the current rocket.</li>
   </ol>
-  
+
+  <h2>Module 1: flight computer state machine</h2>
+  <p>
+    The flight computer is the board that rides inside the rocket. It reads
+    sensors during flight and decides what the rocket is currently doing, so
+    it knows when to log data, broadcast telemetry, and (eventually) fire a
+    recovery charge. Code is in the <code>flight-computer-2026-27</code> repo,
+    mainly in <code>src/flight.rs</code>.
+  </p>
+
+  <h3>The six states</h3>
+  <p>
+    A flight is broken into six states. The computer is always in exactly one
+    of them:
+  </p>
+  <table>
+    <tr><th>State</th><th>Meaning</th></tr>
+    <tr><td><code>Idle</code></td><td>Sitting on the pad, not armed yet.</td></tr>
+    <tr><td><code>Armed</code></td><td>Armed and waiting for launch.</td></tr>
+    <tr><td><code>Burn</code></td><td>Motor is firing, accelerating upward.</td></tr>
+    <tr><td><code>Coast</code></td><td>Motor burned out, still going up on momentum.</td></tr>
+    <tr><td><code>Descent</code></td><td>Past apogee, falling.</td></tr>
+    <tr><td><code>Landed</code></td><td>On the ground.</td></tr>
+  </table>
+
+  <h3>How it decides to switch states</h3>
+  <p>
+    Each loop, the computer gets one sensor reading: vertical acceleration in
+    g's, and altitude in meters above the pad. It compares that reading
+    against the current state and some fixed thresholds to decide whether to
+    move to the next state:
+  </p>
+  <pre><code>fn next_state(current: FlightState, sample: SensorSample, peak_altitude_m: f32) -> FlightState {
+    match current {
+        FlightState::Armed => {
+            if sample.accel_g > BURN_START_ACCEL_G {
+                FlightState::Burn
+            } else {
+                FlightState::Armed
+            }
+        }
+        FlightState::Burn => {
+            if sample.accel_g < BURN_END_ACCEL_G {
+                FlightState::Coast
+            } else {
+                FlightState::Burn
+            }
+        }
+        FlightState::Coast => {
+            // Apogee: altitude has fallen off noticeably from its peak.
+            if sample.altitude_m < peak_altitude_m - 1.0 {
+                FlightState::Descent
+            } else {
+                FlightState::Coast
+            }
+        }
+        // ...
+    }
+}</code></pre>
+  <p>
+    Each state only checks the one condition that matters for leaving it.
+    <code>Armed</code> only watches for acceleration spiking past
+    <code>BURN_START_ACCEL_G</code> (2.0g). <code>Burn</code> only watches for
+    acceleration dropping back down once the motor burns out. <code>Coast</code>
+    watches for altitude dropping below its peak, which is how it detects
+    apogee without needing a downward-facing accelerometer reading to be
+    perfectly clean.
+  </p>
+
+  <h3>Why debounce</h3>
+  <p>
+    Sensor readings are noisy. A single bad sample (vibration, a sensor
+    glitch) could trigger a state change at the wrong time. So the computer
+    does not switch states the instant a threshold is crossed. It requires
+    <code>DEBOUNCE_SAMPLES</code> (5) consecutive samples that all want the
+    same new state before it actually switches:
+  </p>
+  <pre><code>pub fn update(&mut self, sample: SensorSample) -> FlightState {
+    let candidate = next_state(self.state, sample, self.peak_altitude_m);
+
+    if candidate == self.state {
+        self.debounce_count = 0;
+        return self.state;
+    }
+
+    self.debounce_count += 1;
+    if self.debounce_count >= DEBOUNCE_SAMPLES {
+        self.state = candidate;
+        self.debounce_count = 0;
+    }
+
+    self.state
+}</code></pre>
+  <p>
+    If even one sample in that run of 5 doesn't agree, the counter resets to
+    zero and it has to start over. That's what the
+    <code>single_noisy_sample_does_not_flip_state</code> test in
+    <code>flight.rs</code> checks.
+  </p>
+
+  <h3>Check your understanding</h3>
+
+  <div class="quiz" data-answer="b">
+    <p class="quiz-q">
+      1. <code>Descent</code> only moves to <code>Landed</code> when
+      acceleration is near zero <em>and</em> altitude is under 2 meters.
+      Why not just check altitude alone?
+    </p>
+    <label><input type="radio" name="m1q1" value="a"> Altitude sensors are too slow to read on their own.</label>
+    <label><input type="radio" name="m1q1" value="b"> The rocket could be low but still moving (wind, bouncing); near-zero acceleration confirms it has actually stopped.</label>
+    <label><input type="radio" name="m1q1" value="c"> Rust requires every match arm to check at least two fields.</label>
+    <label><input type="radio" name="m1q1" value="d"> It doesn't need both; this is a bug.</label>
+    <button type="button" class="quiz-check">Check answer</button>
+    <p class="quiz-result" hidden></p>
+    <p class="quiz-explain" hidden>
+      Low altitude by itself doesn't prove the rocket is done moving; it
+      could be bouncing or dragging. Requiring near-zero acceleration too
+      means both signals agree before calling it landed.
+    </p>
+  </div>
+
+  <div class="quiz" data-answer="b">
+    <p class="quiz-q">
+      2. If <code>DEBOUNCE_SAMPLES</code> were set to 1 instead of 5, what
+      could happen?
+    </p>
+    <label><input type="radio" name="m1q2" value="a"> Nothing; debounce only matters for landing detection.</label>
+    <label><input type="radio" name="m1q2" value="b"> A single noisy accel spike, like someone bumping the rocket on the pad, could falsely trigger <code>Burn</code>.</label>
+    <label><input type="radio" name="m1q2" value="c"> The code would fail to compile.</label>
+    <label><input type="radio" name="m1q2" value="d"> The flight computer would run faster with no downside.</label>
+    <button type="button" class="quiz-check">Check answer</button>
+    <p class="quiz-result" hidden></p>
+    <p class="quiz-explain" hidden>
+      With <code>DEBOUNCE_SAMPLES = 1</code>, a single reading above
+      <code>BURN_START_ACCEL_G</code> immediately flips the state. One
+      bump or vibration spike is enough; there's no requirement that the
+      reading holds up over several samples.
+    </p>
+  </div>
+
+  <div class="quiz" data-answer="c">
+    <p class="quiz-q">
+      3. What does the <code>single_noisy_sample_does_not_flip_state</code>
+      test in <code>flight.rs</code> check?
+    </p>
+    <label><input type="radio" name="m1q3" value="a"> That the flight computer rejects sensor readings above a hard limit.</label>
+    <label><input type="radio" name="m1q3" value="b"> That <code>peak_altitude_m</code> never decreases during flight.</label>
+    <label><input type="radio" name="m1q3" value="c"> That one sample meeting a new state's threshold, followed by one that doesn't, leaves the state unchanged.</label>
+    <label><input type="radio" name="m1q3" value="d"> That the OLED display updates within 500ms of a state change.</label>
+    <button type="button" class="quiz-check">Check answer</button>
+    <p class="quiz-result" hidden></p>
+    <p class="quiz-explain" hidden>
+      The test feeds one sample that would qualify for <code>Burn</code>,
+      then one that doesn't, and asserts the state is still
+      <code>Armed</code>. That's the debounce counter getting reset by a
+      single disagreeing sample.
+    </p>
+  </div>
+
+  <h2 id="module-2">Module 2: failure handling requirements</h2>
+  <p class="subtitle">Scope: <code>flight-computer-2026-27</code>, all flight-critical code.</p>
+  <p>
+    A rocket is a bad place to find out your code assumed every sensor and
+    radio would work. The full rule list, with code and rationale for
+    each, lives in the <a href="docs.html#firmware-requirements">firmware
+    requirements</a> doc. Read all four (FC-1 through FC-4) before doing
+    the exercises below.
+  </p>
+  <ul class="card-list">
+    <li>
+      <a href="docs.html#fc-1">FC-1</a>
+      <div class="desc">A failed peripheral must not halt the flight computer.</div>
+    </li>
+    <li>
+      <a href="docs.html#fc-2">FC-2</a>
+      <div class="desc">A failed step inside an operation must fail that step, not the process.</div>
+    </li>
+    <li>
+      <a href="docs.html#fc-3">FC-3</a>
+      <div class="desc">Timing and range margins must be calculated, not assumed.</div>
+    </li>
+    <li>
+      <a href="docs.html#fc-4">FC-4</a>
+      <div class="desc">Document what your hardware cannot measure, not just what it can.</div>
+    </li>
+  </ul>
+
+  <h3>Check your understanding</h3>
+
+  <div class="quiz" data-answer="b">
+    <p class="quiz-q">
+      1. In <code>main.rs</code>, a failed radio init returns
+      <code>None</code> instead of panicking. What does FC-1 buy you here?
+    </p>
+    <label><input type="radio" name="m2q1" value="a"> Faster boot time.</label>
+    <label><input type="radio" name="m2q1" value="b"> The flight computer keeps running the state machine even with no working radio, instead of crashing entirely.</label>
+    <label><input type="radio" name="m2q1" value="c"> It automatically retries the radio every second.</label>
+    <label><input type="radio" name="m2q1" value="d"> It uses less memory than <code>Result</code> would.</label>
+    <button type="button" class="quiz-check">Check answer</button>
+    <p class="quiz-result" hidden></p>
+    <p class="quiz-explain" hidden>
+      <code>Option&lt;Radio&gt;</code> lets the rest of the program carry
+      on without a radio. The flight state machine never touches it
+      directly, so losing the radio only costs you telemetry, not the
+      whole board.
+    </p>
+  </div>
+
+  <div class="quiz" data-answer="b">
+    <p class="quiz-q">
+      2. Once a real sensor driver exists, which approach best fits the
+      FC-1/FC-2 pattern if a single sensor reading fails to come back?
+    </p>
+    <label><input type="radio" name="m2q2" value="a"> Panic immediately so the bug gets noticed right away.</label>
+    <label><input type="radio" name="m2q2" value="b"> Skip updating on that tick and try again next loop, the same way a failed LoRa send just gets retried.</label>
+    <label><input type="radio" name="m2q2" value="c"> Power off the whole board until the sensor is fixed.</label>
+    <label><input type="radio" name="m2q2" value="d"> Ignore the pattern; sensors are a special case.</label>
+    <button type="button" class="quiz-check">Check answer</button>
+    <p class="quiz-result" hidden></p>
+    <p class="quiz-explain" hidden>
+      This mirrors FC-2: one failed step (one bad sensor read) should fail
+      that step, not the process. The loop runs again 20ms later; one
+      missed sample is cheap, a crash mid-flight is not.
+    </p>
+  </div>
+
+  <div class="quiz" data-answer="b">
+    <p class="quiz-q">
+      3. Which of these, if it failed, would currently take down more
+      than just its own subsystem?
+    </p>
+    <label><input type="radio" name="m2q3" value="a"> The OLED failing to init (handled by FC-1: logs a warning, continues without a display).</label>
+    <label><input type="radio" name="m2q3" value="b"> The PMU I2C call in <code>power.power_on_all().await.expect(...)</code> in <code>main.rs</code>, which panics the whole program if it fails.</label>
+    <label><input type="radio" name="m2q3" value="c"> A single failed LoRa send (handled by FC-2: logs, records <code>last_tx_ok</code>, retries next loop).</label>
+    <label><input type="radio" name="m2q3" value="d"> None of these; everything in the repo already degrades gracefully.</label>
+    <button type="button" class="quiz-check">Check answer</button>
+    <p class="quiz-result" hidden></p>
+    <p class="quiz-explain" hidden>
+      <code>main.rs</code> calls <code>.expect(...)</code> on
+      <code>power_on_all()</code>. If the PMU I2C bus doesn't respond,
+      that's a hard panic before the flight loop even spawns, unlike the
+      radio and OLED init right below it. It's a real gap against FC-1.
+    </p>
+  </div>
+
+  <h2>Module 3: sharing state between tasks</h2>
+  <p>
+    <code>main.rs</code> runs two separate async tasks on the embassy
+    executor: <code>flight_loop_task</code>, which updates the flight
+    state every 20ms, and <code>telemetry_display_task</code>, which reads
+    that state every 500ms to draw the OLED and send a LoRa packet. They
+    need to share one piece of data, the current <code>FlightState</code>,
+    without either task blocking the other.
+  </p>
+
+  <h3>An atomic instead of a lock</h3>
+  <pre><code>static FLIGHT_STATE: AtomicU8 = AtomicU8::new(0);
+
+// in flight_loop_task:
+FLIGHT_STATE.store(state.to_u8(), Ordering::Relaxed);
+
+// in telemetry_display_task:
+let flight_state = FlightState::from_u8(FLIGHT_STATE.load(Ordering::Relaxed));</code></pre>
+  <p>
+    <code>flight_loop_task</code> writes the state every 20ms;
+    <code>telemetry_display_task</code> reads it every 500ms. Neither task
+    ever waits on the other. An <code>AtomicU8</code> can only hold a
+    plain integer, not a Rust enum directly, which is why
+    <code>FlightState</code> has <code>to_u8</code>/<code>from_u8</code>
+    methods: they convert the enum to a number going in, and back to an
+    enum coming out.
+  </p>
+
+  <h3>Check your understanding</h3>
+
+  <div class="quiz" data-answer="b">
+    <p class="quiz-q">
+      1. Why does <code>FlightState</code> need <code>to_u8</code> and
+      <code>from_u8</code> at all, instead of storing the enum directly?
+    </p>
+    <label><input type="radio" name="m3q1" value="a"> Enums in Rust can't derive <code>Debug</code>.</label>
+    <label><input type="radio" name="m3q1" value="b"> <code>AtomicU8</code> can only hold a plain <code>u8</code>, not an arbitrary enum, so the enum has to be packed into a number to live in it.</label>
+    <label><input type="radio" name="m3q1" value="c"> It makes the code run faster.</label>
+    <label><input type="radio" name="m3q1" value="d"> It's required for the OLED driver to display text.</label>
+    <button type="button" class="quiz-check">Check answer</button>
+    <p class="quiz-result" hidden></p>
+    <p class="quiz-explain" hidden>
+      Atomic types only exist for primitive integers (and a few others).
+      To share a custom enum across tasks this way, you encode it as a
+      <code>u8</code> on the way in and decode it on the way out.
+    </p>
+  </div>
+
+  <div class="quiz" data-answer="c">
+    <p class="quiz-q">
+      2. Why is a plain <code>AtomicU8</code> enough here, instead of an
+      async <code>Mutex&lt;FlightState&gt;</code>?
+    </p>
+    <label><input type="radio" name="m3q2" value="a"> Mutexes don't exist in <code>no_std</code> Rust.</label>
+    <label><input type="radio" name="m3q2" value="b"> <code>FlightState</code> is too large to put behind a mutex.</label>
+    <label><input type="radio" name="m3q2" value="c"> A store/load on an atomic never blocks, so <code>flight_loop_task</code> can never get stuck waiting on a lock that <code>telemetry_display_task</code> is holding.</label>
+    <label><input type="radio" name="m3q2" value="d"> Atomics are always a drop-in replacement for mutexes, with no tradeoffs.</label>
+    <button type="button" class="quiz-check">Check answer</button>
+    <p class="quiz-result" hidden></p>
+    <p class="quiz-explain" hidden>
+      <code>flight_loop_task</code> has a hard 20ms cadence to keep up
+      with. A mutex can make one task wait on another; a single
+      <code>u8</code> flag read or written atomically never does. The
+      tradeoff is that an atomic can only safely carry something this
+      small and simple, not a larger struct.
+    </p>
+  </div>
+
+  <h2>Module 4: talking to hardware over I2C</h2>
+  <p>
+    The OLED display driver in <code>src/oled.rs</code> is hand-written
+    rather than using an existing crate (the comment at the top explains
+    why: a HAL version mismatch). It's a good example of the kind of
+    byte-level work that goes into a peripheral driver.
+  </p>
+
+  <h3>Probing for an address</h3>
+  <p>
+    The OLED can be wired to one of two I2C addresses depending on the
+    board variant. Rather than assume one, <code>Oled::new</code> tries
+    both:
+  </p>
+  <pre><code>async fn probe_address(i2c: &mut I2C) -> Result<u8, E> {
+    // A no-op command write is enough to check for an ACK.
+    if i2c
+        .write(pins::OLED_I2C_ADDRESS_PRIMARY, &[CMD_CONTROL_BYTE, 0xE3])
+        .await
+        .is_ok()
+    {
+        return Ok(pins::OLED_I2C_ADDRESS_PRIMARY);
+    }
+    i2c.write(pins::OLED_I2C_ADDRESS_FALLBACK, &[CMD_CONTROL_BYTE, 0xE3])
+        .await?;
+    Ok(pins::OLED_I2C_ADDRESS_FALLBACK)
+}</code></pre>
+  <p>
+    An I2C write only succeeds if some chip on the bus acknowledges that
+    address. Writing a harmless no-op command byte is enough to test
+    "is anything listening here" without needing a real command yet.
+  </p>
+
+  <h3>Only sending what changed</h3>
+  <p>
+    The display's memory is split into 8 horizontal pages. <code>flush</code>
+    keeps a <code>shadow</code> copy of what was last actually sent, and
+    skips any page that hasn't changed since:
+  </p>
+  <pre><code>for page in 0..PAGES {
+    let start = page * WIDTH as usize;
+    let end = start + WIDTH as usize;
+
+    if self.buffer[start..end] == self.shadow[start..end] {
+        continue;
+    }
+    // ... send this page over I2C ...
+    self.shadow[start..end].copy_from_slice(&self.buffer[start..end]);
+}</code></pre>
+  <p>
+    I2C is slow compared to the CPU. If only one line of text changed,
+    there's no reason to resend all 64 rows; comparing against
+    <code>shadow</code> first means only the pages that actually changed
+    get written.
+  </p>
+
+  <h3>Check your understanding</h3>
+
+  <div class="quiz" data-answer="c">
+    <p class="quiz-q">
+      1. Why does <code>probe_address</code> try a write to
+      <code>OLED_I2C_ADDRESS_PRIMARY</code> before falling back to
+      <code>OLED_I2C_ADDRESS_FALLBACK</code>?
+    </p>
+    <label><input type="radio" name="m4q1" value="a"> The fallback address is slower to communicate with.</label>
+    <label><input type="radio" name="m4q1" value="b"> Rust requires trying addresses in ascending numeric order.</label>
+    <label><input type="radio" name="m4q1" value="c"> Different board variants wire the display to different addresses, so the code has to find out which one actually acknowledges before it can talk to it.</label>
+    <label><input type="radio" name="m4q1" value="d"> It's a retry for transient bus noise, not a real address difference.</label>
+    <button type="button" class="quiz-check">Check answer</button>
+    <p class="quiz-result" hidden></p>
+    <p class="quiz-explain" hidden>
+      Per the comment in <code>pins.rs</code>, sub-variants of this board
+      wire the display to either <code>0x3D</code> or <code>0x3C</code>.
+      Probing both at startup means the same firmware works on either
+      wiring.
+    </p>
+  </div>
+
+  <div class="quiz" data-answer="b">
+    <p class="quiz-q">
+      2. What does comparing <code>buffer[start..end]</code> against
+      <code>shadow[start..end]</code> in <code>flush</code> actually save?
+    </p>
+    <label><input type="radio" name="m4q2" value="a"> It saves RAM, since <code>shadow</code> replaces the need for <code>buffer</code>.</label>
+    <label><input type="radio" name="m4q2" value="b"> It saves I2C traffic: pages that haven't changed since the last flush don't get resent.</label>
+    <label><input type="radio" name="m4q2" value="c"> It prevents the OLED from ever displaying a stale frame.</label>
+    <label><input type="radio" name="m4q2" value="d"> It saves a CPU cycle by skipping the <code>clear()</code> call.</label>
+    <button type="button" class="quiz-check">Check answer</button>
+    <p class="quiz-result" hidden></p>
+    <p class="quiz-explain" hidden>
+      Every page sent over I2C costs time. If a page's bytes are
+      identical to what's already shown (per <code>shadow</code>), there's
+      nothing new to draw, so that page is skipped entirely.
+    </p>
+  </div>
+
+  <div class="quiz" data-answer="a">
+    <p class="quiz-q">
+      3. In the <code>DrawTarget</code> implementation, each pixel's
+      position is converted with <code>page = y / 8</code> and
+      <code>bit = y % 8</code>. Why divide by 8 specifically?
+    </p>
+    <label><input type="radio" name="m4q3" value="a"> The SH1106 stores its memory in 8-row pages, with each byte holding 8 vertically stacked pixels, so <code>y / 8</code> picks the page and <code>y % 8</code> picks the bit within it.</label>
+    <label><input type="radio" name="m4q3" value="b"> 8 is the number of characters that fit in <code>LINE_WIDTH_CHARS</code>.</label>
+    <label><input type="radio" name="m4q3" value="c"> It converts pixels to bytes assuming a 1-byte-per-pixel colour depth.</label>
+    <label><input type="radio" name="m4q3" value="d"> It's an arbitrary scaling factor that could be any number.</label>
+    <button type="button" class="quiz-check">Check answer</button>
+    <p class="quiz-result" hidden></p>
+    <p class="quiz-explain" hidden>
+      <code>HEIGHT / 8</code> gives <code>PAGES</code> because the display
+      is organized in 8-pixel-tall pages. Each byte in <code>buffer</code>
+      packs 8 vertical pixels as bits, so finding a pixel means finding
+      its page (<code>y / 8</code>) and then its bit inside that page's
+      byte (<code>y % 8</code>).
+    </p>
+  </div>
  </main>
 
 <footer>
   Design Tech Rocketry
 </footer>
+<script src="quiz.js"></script>
 </body>
 </html>

@@ -145,6 +145,73 @@ code {
   font-size: 0.9em;
 }
 
+pre {
+  background: var(--bg-alt);
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  padding: 0.9rem 1rem;
+  overflow-x: auto;
+  font-size: 0.85rem;
+}
+
+pre code {
+  background: none;
+  padding: 0;
+}
+
+.quiz {
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  padding: 1rem 1.1rem;
+  margin: 1rem 0;
+  background: var(--bg-alt);
+}
+
+.quiz-q {
+  font-weight: 600;
+  margin: 0 0 0.6rem;
+}
+
+.quiz label {
+  display: block;
+  margin-bottom: 0.4rem;
+  cursor: pointer;
+}
+
+.quiz-check {
+  margin-top: 0.4rem;
+  background: var(--bg);
+  color: var(--fg);
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  padding: 0.4rem 0.9rem;
+  font-size: 0.9rem;
+  cursor: pointer;
+}
+
+.quiz-check:hover {
+  border-color: var(--link);
+}
+
+.quiz-result {
+  margin-top: 0.6rem;
+  font-weight: 600;
+}
+
+.quiz-result.correct {
+  color: #7ee787;
+}
+
+.quiz-result.incorrect {
+  color: #ff7b72;
+}
+
+.quiz-explain {
+  margin-top: 0.3rem;
+  color: var(--fg-dim);
+  font-size: 0.9rem;
+}
+
 footer {
   border-top: 1px solid var(--border);
   padding: 1.5rem;
